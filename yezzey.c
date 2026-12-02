@@ -28,6 +28,7 @@
 #include "cdb/cdbvars.h"
 
 /* commands / executor / tcop */
+#include "commands/defrem.h"
 #include "commands/extension.h"
 #include "executor/spi.h"
 #include "tcop/utility.h"
@@ -1205,11 +1206,55 @@ readOnlyTree, ProcessUtilityContext context, ParamListInfo params,
 
 #define YEZZEYTABLESPACE_NAME "yezzey(cloud-storage)"
 
+static void yezzey_initialize_created_offload(Oid relation_oid) {
+  Relation relation = relation_open(relation_oid, NoLock);
+  if (!RelationIsAoRows(relation) && !RelationIsAoCols(relation))
+    ereport(ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("offloaded is only supported for append-only tables")));
+
+  Oid extension_oid = get_extension_oid("yezzey", false);
+  Relation extensions = heap_open(ExtensionRelationId, AccessShareLock);
+  ScanKeyData key;
+  ScanKeyInit(&key, ObjectIdAttributeNumber, BTEqualStrategyNumber, F_OIDEQ,
+              ObjectIdGetDatum(extension_oid));
+  SysScanDesc scan =
+      systable_beginscan(extensions, ExtensionOidIndexId, true, NULL, 1, &key);
+  HeapTuple tuple = systable_getnext(scan);
+  if (!HeapTupleIsValid(tuple))
+    elog(ERROR, "cache lookup failed for extension %u", extension_oid);
+  char *extension_schema =
+      get_namespace_name(((Form_pg_extension)GETSTRUCT(tuple))->extnamespace);
+  systable_endscan(scan);
+  heap_close(extensions, AccessShareLock);
+
+  Datum args[] = {
+      CStringGetTextDatum(get_namespace_name(RelationGetNamespace(relation))),
+      CStringGetTextDatum(RelationGetRelationName(relation))};
+  Oid types[] = {TEXTOID, TEXTOID};
+  relation_close(relation, NoLock);
+
+  char *function = quote_qualified_identifier(extension_schema,
+                                              "yezzey_define_offload_policy");
+  char *query = psprintf("SELECT %s($1, $2)", function);
+
+  /* The installed policy dispatches to the segments and owns the marker. */
+  if (SPI_connect() != SPI_OK_CONNECT)
+    elog(ERROR, "could not connect to SPI for Yezzey offload");
+  if (SPI_execute_with_args(query, 2, types, args, NULL, false, 0) !=
+      SPI_OK_SELECT)
+    elog(ERROR, "could not initialize Yezzey offload");
+  if (SPI_finish() != SPI_OK_FINISH)
+    elog(ERROR, "could not finish SPI for Yezzey offload");
+}
+
 static void yezzey_ProcessUtility_hook(Node *parsetree, const char *queryString,
                                        ProcessUtilityContext context,
                                        ParamListInfo params, DestReceiver *dest,
                                        char *completionTag) {
   RangeVar *post_alter_offload_rel;
+  Oid create_namespace = InvalidOid;
+  CreateStmt local_create;
   ListCell *lcmd;
 
   newTOASTTableSpace = InvalidOid;
@@ -1219,6 +1264,33 @@ static void yezzey_ProcessUtility_hook(Node *parsetree, const char *queryString,
   switch (nodeTag(parsetree)) {
   case T_CreateStmt: {
     CreateStmt *stmt = (CreateStmt *)parsetree;
+    if (Gp_role != GP_ROLE_EXECUTE) {
+      ListCell *cell;
+      foreach (cell, stmt->options) {
+        DefElem *option = (DefElem *)lfirst(cell);
+        bool enabled;
+        if (option->defnamespace != NULL ||
+            pg_strcasecmp(option->defname, "offloaded") != 0 ||
+            (option->arg != NULL &&
+             (!parse_bool(defGetString(option), &enabled) || !enabled)))
+          continue;
+
+        Oid existing;
+        Oid namespace_oid = RangeVarGetAndCheckCreationNamespace(
+            stmt->relation, NoLock, &existing);
+        if (!stmt->if_not_exists || !OidIsValid(existing)) {
+          /* Create local storage first, then apply the installed policy. */
+          local_create = *stmt;
+          local_create.options =
+              list_delete_ptr(list_copy(stmt->options), option);
+          parsetree = (Node *)&local_create;
+          create_namespace = namespace_oid;
+        }
+        break;
+      }
+    }
+    if (OidIsValid(create_namespace))
+      break;
     if (stmt->tablespacename != NULL &&
         strcmp(stmt->tablespacename, YEZZEYTABLESPACE_NAME) == 0) {
       /* save range var for latter. */
@@ -1271,7 +1343,11 @@ static void yezzey_ProcessUtility_hook(Node *parsetree, const char *queryString,
   prev_ProcessUtility_hook(parsetree, queryString, context, params, dest,
                            completionTag);
 
-  if (post_alter_offload_rel != NULL) {
+  if (OidIsValid(create_namespace)) {
+    Oid relation_oid =
+        get_relname_relid(local_create.relation->relname, create_namespace);
+    yezzey_initialize_created_offload(relation_oid);
+  } else if (post_alter_offload_rel != NULL) {
 
     Relation rel = relation_openrv(post_alter_offload_rel, NoLock);
     YezzeyDefineOffloadPolicy(RelationGetRelid(rel));

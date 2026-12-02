@@ -75,6 +75,7 @@ REGRESS = \
 	  yezzey-stat \
 	  yezzey-alter-ts \
 	  yezzey-create-offloaded \
+	  yezzey-create-offloaded-option \
 	  yezzey-offload-errors
 
 ifdef USE_PGXS
